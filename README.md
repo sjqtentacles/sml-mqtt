@@ -1,5 +1,7 @@
 # sml-mqtt
 
+[![CI](https://github.com/sjqtentacles/sml-mqtt/actions/workflows/ci.yml/badge.svg)](https://github.com/sjqtentacles/sml-mqtt/actions)
+
 Pure [Standard ML](https://en.wikipedia.org/wiki/Standard_ML) implementation of
 an **MQTT 3.1.1 / 5.0 control-packet codec** plus a **pure client state
 machine** — with **zero dependencies**. Builds and tests cleanly under both
