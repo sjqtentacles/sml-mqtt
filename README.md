@@ -27,8 +27,8 @@ client*:
   by id/value pairs). Protocol level 4 (3.1.1) vs 5 (5.0) is distinguished in
   CONNECT; all 27 properties of the 5.0 specification round-trip, as does an
   empty block. A *Session Expiry Interval* of `0wxFFFFFFFF` is the session that
-  never expires. SUBSCRIBE carries the 5.0 subscription options (No Local,
-  Retain As Published, Retain Handling).
+  never expires. A SUBSCRIBE with 5.0 options (No Local, Retain As
+  Published, Retain Handling) is a `SUBSCRIBE5`; any other is a `SUBSCRIBE`.
 - **Pure client** — `Client.step : state * input -> state * output list`
   models the connection as a value. The transport is *injected*: you feed it
   client commands and incoming packets, and it returns the packets to send
@@ -116,8 +116,7 @@ sig
                    packetId : int option, payload : Word8Vector.vector,
                    properties : properties }
     | PUBACK of int | PUBREC of int | PUBREL of int | PUBCOMP of int
-    | SUBSCRIBE of { packetId : int,
-                     subscriptions : (string * subOptions) list,
+    | SUBSCRIBE of { packetId : int, subscriptions : (string * qos) list,
                      properties : properties }
     | SUBACK of { packetId : int, returnCodes : int list,
                   properties : properties }
@@ -127,6 +126,9 @@ sig
                     properties : properties }
     | PINGREQ | PINGRESP | DISCONNECT
     | AUTH of { reasonCode : int, properties : properties }
+    | SUBSCRIBE5 of { packetId : int,
+                      subscriptions : (string * subOptions) list,
+                      properties : properties }
 
   val encodeRemainingLength : int -> Word8Vector.vector
   val decodeRemainingLength : Word8Vector.vector * int -> int * int
@@ -157,7 +159,8 @@ end
 `encode`/`decode` use the MQTT 3.1.1 wire format; `encodeWith`/`decodeWith`
 take an explicit `version` (only `V5` emits a properties block). Malformed,
 truncated or out-of-range input raises `Mqtt`, and so do bytes after the packet:
-pass one packet at a time. The will, user name and password of a CONNECT, and
+pass one packet at a time
+(`mqtt.sig` says how to find where each ends). The will, user name and password of a CONNECT, and
 the 5.0 reason code and properties of PUBACK, PUBREC, PUBREL, PUBCOMP and
 DISCONNECT, are skipped when decoding, as `packet` has no field for them.
 
@@ -196,7 +199,7 @@ make test        # MLton
 make test-poly   # Poly/ML
 ```
 
-Both compilers report `235 passed, 0 failed`.
+Both compilers report `242 passed, 0 failed`.
 
 ## License
 

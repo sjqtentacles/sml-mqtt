@@ -65,8 +65,7 @@ struct
     | PUBREC  of int
     | PUBREL  of int
     | PUBCOMP of int
-    | SUBSCRIBE of { packetId : int,
-                     subscriptions : (string * subOptions) list,
+    | SUBSCRIBE of { packetId : int, subscriptions : (string * qos) list,
                      properties : properties }
     | SUBACK    of { packetId : int, returnCodes : int list,
                      properties : properties }
@@ -78,6 +77,9 @@ struct
     | PINGRESP
     | DISCONNECT
     | AUTH of { reasonCode : int, properties : properties }
+    | SUBSCRIBE5 of { packetId : int,
+                      subscriptions : (string * subOptions) list,
+                      properties : properties }
 
   (* ===================== small byte builders (int lists) ============== *)
 
@@ -184,6 +186,12 @@ struct
         else qosNum qos + extra
       end
 
+  (* no option but the QoS is set *)
+  fun plain (_, { noLocal, retainAsPublished, retainHandling, ... } : subOptions) =
+    not noLocal andalso not retainAsPublished andalso retainHandling = 0
+
+  fun withOpts (f, q) = (f, subQos q)
+
   fun nonEmpty [] = raise Mqtt "no topic filter"
     | nonEmpty xs = xs
 
@@ -225,6 +233,10 @@ struct
       | PUBREL  id => (0x62, idb id)   (* reserved flags 0010 *)
       | PUBCOMP id => (0x70, idb id)
       | SUBSCRIBE { packetId, subscriptions, properties } =>
+          encodeBody ver
+            (SUBSCRIBE5 { packetId = packetId, properties = properties,
+                          subscriptions = List.map withOpts subscriptions })
+      | SUBSCRIBE5 { packetId, subscriptions, properties } =>
           let
             val subs = List.concat
               (List.map (fn (f, opts) => strb f @ [subOptByte ver opts])
@@ -451,9 +463,14 @@ struct
                                     retainAsPublished = (x div 8) mod 2 = 1,
                                     retainHandling = x div 16 }
                    in loop (i + 1, (f, opts) :: acc) end
+            val subs = nonEmpty (loop (i, []))
           in
-            SUBSCRIBE { packetId = pid, subscriptions = nonEmpty (loop (i, [])),
-                        properties = props }
+            if List.all plain subs
+            then SUBSCRIBE { packetId = pid, properties = props,
+                             subscriptions = List.map (fn (f, opts) =>
+                                                         (f, #qos opts)) subs }
+            else SUBSCRIBE5 { packetId = pid, subscriptions = subs,
+                              properties = props }
           end
       | 9 =>
           let
@@ -579,8 +596,7 @@ struct
         | Command (Subscribe { filters }) =>
             (mk (version, conn, idAfter nextId, pendingIn),
              [Send (SUBSCRIBE { packetId = nextId,
-                                subscriptions =
-                                  List.map (fn (f, q) => (f, subQos q)) filters,
+                                subscriptions = filters,
                                 properties = [] })])
         | Command Disconnect =>
             (mk (version, false, nextId, pendingIn), [Send DISCONNECT])

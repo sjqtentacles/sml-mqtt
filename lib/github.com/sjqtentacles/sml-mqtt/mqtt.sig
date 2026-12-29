@@ -78,8 +78,7 @@ sig
     | PUBREC  of int
     | PUBREL  of int
     | PUBCOMP of int
-    | SUBSCRIBE of { packetId : int,
-                     subscriptions : (string * subOptions) list,
+    | SUBSCRIBE of { packetId : int, subscriptions : (string * qos) list,
                      properties : properties }
     | SUBACK    of { packetId : int, returnCodes : int list,
                      properties : properties }
@@ -91,6 +90,12 @@ sig
     | PINGRESP
     | DISCONNECT
     | AUTH of { reasonCode : int, properties : properties }
+    (* A SUBSCRIBE that sets an MQTT 5.0 option other than the QoS.  Decoding
+       gives [SUBSCRIBE] when no subscription in the packet does; encoding
+       takes either. *)
+    | SUBSCRIBE5 of { packetId : int,
+                      subscriptions : (string * subOptions) list,
+                      properties : properties }
 
   (* ---- "Remaining Length" variable-length integer (1..4 bytes) ---- *)
   (* Encode an int in [0, 268435455] as MQTT's variable byte integer. *)
@@ -106,8 +111,9 @@ sig
   (* Encoding raises [Mqtt] on a field that does not fit its wire size, and on
      a PUBLISH whose [packetId] is not [NONE] exactly when [qos] is [QoS0], on
      packet id 0 and on an empty list of subscriptions or filters.
-     The vector to decode must hold exactly one packet; its length can be found
-     with [decodeRemainingLength (v, 1)].  Decoding skips, without an error,
+     The vector to decode must hold exactly one packet.  To take packets from a
+     longer one, note that the packet at offset [i] has [1 + used + len] bytes,
+     where [(len, used) = decodeRemainingLength (v, i + 1)].  Decoding skips, without an error,
      what [packet] has no field for: the will, user name and password of a
      CONNECT, and the MQTT 5.0 reason code and properties of a PUBACK, PUBREC,
      PUBREL, PUBCOMP or DISCONNECT. *)

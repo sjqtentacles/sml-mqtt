@@ -95,7 +95,7 @@ struct
 
       (* 5. SUBSCRIBE packet id 10, filter "a/b" QoS 0 (byte1 = 0x82) *)
       val () = rt311 "SUBSCRIBE id=10 a/b qos0"
-        ( SUBSCRIBE { packetId = 10, subscriptions = [("a/b", subQos QoS0)],
+        ( SUBSCRIBE { packetId = 10, subscriptions = [("a/b", QoS0)],
                       properties = [] },
           bytes [0x82,0x08,0x00,0x0A,0x00,0x03,0x61,0x2F,0x62,0x00] )
 
@@ -143,7 +143,7 @@ struct
       (* SUBSCRIBE two filters, mixed QoS *)
       val () = rt311 "SUBSCRIBE two filters"
         ( SUBSCRIBE { packetId = 7,
-                      subscriptions = [("a/b", subQos QoS1), ("c", subQos QoS2)],
+                      subscriptions = [("a/b", QoS1), ("c", QoS2)],
                       properties = [] },
           bytes [0x82,0x0C,0x00,0x07,
                  0x00,0x03,0x61,0x2F,0x62,0x01,
@@ -277,7 +277,7 @@ struct
               (Client.Subscribe { filters = [("a/b", QoS0)] }))
       val () = checkEq "subscribe emits SUBSCRIBE id=1"
                  ([Client.Send (SUBSCRIBE { packetId = 1,
-                      subscriptions = [("a/b", subQos QoS0)], properties = [] })],
+                      subscriptions = [("a/b", QoS0)], properties = [] })],
                   out10)
 
       (* inbound QoS1 PUBLISH -> respond PUBACK and deliver *)
@@ -432,7 +432,7 @@ struct
 
       (* ===== subscription options ===== *)
       val () = section "subscription options"
-      fun sub opts = SUBSCRIBE { packetId = 10, subscriptions = [("a/b", opts)],
+      fun sub opts = SUBSCRIBE5 { packetId = 10, subscriptions = [("a/b", opts)],
                                  properties = [] }
       fun subRaw x = bytes [0x82,0x09,0x00,0x0A,0x00,0x00,0x03,0x61,0x2F,0x62,x]
       val () = rt5 "no local"
@@ -444,6 +444,24 @@ struct
       val () = rt5 "all options"
         (sub { qos = QoS2, noLocal = true, retainAsPublished = true,
                retainHandling = 2 }, subRaw 0x2E)
+      val () = rt5 "two filters, options on the second only"
+        ( SUBSCRIBE5 { packetId = 10, properties = [],
+                       subscriptions =
+                         [("a", subQos QoS1),
+                          ("b", { qos = QoS0, noLocal = false,
+                                  retainAsPublished = false,
+                                  retainHandling = 1 })] },
+          bytes [0x82,0x0B,0x00,0x0A,0x00,
+                 0x00,0x01,0x61,0x01, 0x00,0x01,0x62,0x10] )
+      val () = rt5 "no options is a SUBSCRIBE"
+        ( SUBSCRIBE { packetId = 10, subscriptions = [("a/b", QoS1)],
+                      properties = [] }, subRaw 0x01 )
+      val () = checkBytes "SUBSCRIBE5 without options encodes alike"
+                 (subRaw 0x01, encodeWith V5 (sub (subQos QoS1)))
+      val () = checkBytes "SUBSCRIBE5 without options under 3.1.1"
+                 (encode (SUBSCRIBE { packetId = 10, properties = [],
+                                      subscriptions = [("a/b", QoS2)] }),
+                  encode (sub (subQos QoS2)))
       fun handling n = sub { qos = QoS0, noLocal = false,
                              retainAsPublished = false, retainHandling = n }
       val () = raisesMqtt "encode retain handling 3"
@@ -509,6 +527,22 @@ struct
            UNSUBSCRIBE { packetId = 1, filters = [], properties = [] }) ]
       val () = accepted V311 ("3.1.1 allows a padded remaining length",
                               PINGREQ, [0xC0,0x80,0x00])
+
+      (* ===== consecutive packets, split as mqtt.sig describes ===== *)
+      val () = section "consecutive packets"
+      fun split (v, i) =
+        if i >= Word8Vector.length v then []
+        else
+          let val (len, used) = decodeRemainingLength (v, i + 1)
+              val size = 1 + used + len
+          in decode (Word8VectorSlice.vector
+                       (Word8VectorSlice.slice (v, i, SOME size)))
+             :: split (v, i + size) end
+      val three = [ PINGREQ, publish (QoS1, false, false, "a", SOME 7,
+                                      String.implode (List.tabulate (200, fn _ => #"x"))),
+                    PUBACK 9 ]
+      val () = checkEq "three packets in one vector"
+                 (three, split (Word8Vector.concat (List.map encode three), 0))
 
       (* ===== valid fields that [packet] cannot hold ===== *)
       val () = section "fields skipped when decoding"
