@@ -309,6 +309,103 @@ struct
                  ([Client.Send DISCONNECT], out14)
       val () = checkBool "not connected after disconnect"
                  (false, Client.connected st14)
+
+      fun raisesMqtt name f =
+        check name ((ignore (f ()); false) handle Mqtt _ => true | _ => false)
+
+      (* ===== CONNECT follows its own protocol level ===== *)
+      val () = section "CONNECT version differs from the codec version"
+      fun connect ver =
+        CONNECT { version = ver, cleanSession = true, keepAlive = 60,
+                  clientId = "test", properties = [] }
+      val () = check "v5 CONNECT through encode/decode"
+                 (decode (encode (connect V5)) = connect V5
+                  handle Mqtt _ => false)
+      val () = checkEq "v3.1.1 CONNECT through the v5 codec"
+                 (connect V311, decodeWith V5 (encodeWith V5 (connect V311)))
+      val () = checkBytes "v5 CONNECT bytes do not depend on the codec version"
+                 (encodeWith V5 (connect V5), encodeWith V311 (connect V5))
+
+      (* ===== integers at their wire limits ===== *)
+      val () = section "integer limits"
+      val () = raisesMqtt "remlen fifth byte 7F raises Mqtt"
+                 (fn () => decodeRemainingLength
+                             (bytes [0xFF,0xFF,0xFF,0xFF,0x7F], 0))
+      val () = raisesMqtt "packet with a five-byte remlen raises Mqtt"
+                 (fn () => decode (bytes [0x10,0xFF,0xFF,0xFF,0xFF,0x7F]))
+      val () = raisesMqtt "truncated remlen raises Mqtt"
+                 (fn () => decodeRemainingLength (bytes [0x80], 0))
+      val () = raisesMqtt "remlen offset past the end raises Mqtt"
+                 (fn () => decodeRemainingLength (bytes [0x00], 1))
+      fun expiry b =
+        decodeWith V5 (bytes ([0x20,0x08,0x00,0x00,0x05,0x11] @ b))
+      fun ack n = CONNACK { sessionPresent = false, returnCode = 0,
+                            properties = [SessionExpiryInterval n] }
+      val () = checkEq "session expiry 2^31-1"
+                 (ack 2147483647, expiry [0x7F,0xFF,0xFF,0xFF])
+      val () = checkBytes "session expiry 2^31-1 (encode)"
+                 (bytes [0x20,0x08,0x00,0x00,0x05,0x11,0x7F,0xFF,0xFF,0xFF],
+                  encodeWith V5 (ack 2147483647))
+      (* Not representable in a 32-bit int: Mqtt there, the value elsewhere. *)
+      val () = check "session expiry FF FF FF FF is exact or Mqtt"
+                 ((case expiry [0xFF,0xFF,0xFF,0xFF] of
+                     CONNACK { properties = [SessionExpiryInterval n], ... } =>
+                       Int.toString n = "4294967295"
+                   | _ => false)
+                  handle Mqtt _ => true | Overflow => false)
+      val () = raisesMqtt "negative session expiry raises Mqtt"
+                 (fn () => encodeWith V5 (ack ~1))
+
+      (* ===== fields the encoder must refuse ===== *)
+      val () = section "encode errors"
+      val () = raisesMqtt "qos1 PUBLISH without packet id"
+                 (fn () => encode (publish (QoS1, false, false, "a", NONE, "hi")))
+      val () = raisesMqtt "qos2 PUBLISH without packet id"
+                 (fn () => encode (publish (QoS2, false, false, "a", NONE, "hi")))
+      val () = raisesMqtt "qos0 PUBLISH with packet id"
+                 (fn () => encode (publish (QoS0, false, false, "a", SOME 1, "hi")))
+      fun connack rc = CONNACK { sessionPresent = false, returnCode = rc,
+                                 properties = [] }
+      val () = raisesMqtt "CONNACK code 256" (fn () => encode (connack 256))
+      val () = raisesMqtt "CONNACK code -1" (fn () => encode (connack ~1))
+      val () = checkEq "CONNACK code 255 round-trips"
+                 (connack 255, decode (encode (connack 255)))
+      val () = raisesMqtt "SUBACK code 256"
+                 (fn () => encode (SUBACK { packetId = 1, returnCodes = [0, 256],
+                                            properties = [] }))
+      val () = raisesMqtt "v5 UNSUBACK code 256"
+                 (fn () => encodeWith V5 (UNSUBACK { packetId = 1,
+                                                     returnCodes = [256],
+                                                     properties = [] }))
+      val () = raisesMqtt "AUTH reason 256"
+                 (fn () => encodeWith V5 (AUTH { reasonCode = 256,
+                                                 properties = [] }))
+
+      (* ===== client: refusal, server DISCONNECT, id wrap ===== *)
+      val () = section "client connection flag and packet ids"
+      fun incoming (st, p) = #1 (Client.step (st, Client.Incoming p))
+      val () = checkBool "refused CONNACK leaves it disconnected"
+                 (false, Client.connected (incoming (st1, connack 5)))
+      val () = checkBool "refused CONNACK clears the flag"
+                 (false, Client.connected (incoming (st2, connack 5)))
+      val () = checkBool "server DISCONNECT clears the flag"
+                 (false, Client.connected (incoming (st2, DISCONNECT)))
+      val sub = Client.Command (Client.Subscribe { filters = [("a", QoS0)] })
+      fun nextIdOf st =
+        (case Client.step (st, sub) of
+           (_, [Client.Send (SUBSCRIBE { packetId, ... })]) => packetId
+         | _ => ~1)
+      fun subscribeTimes (0, st) = st
+        | subscribeTimes (n, st) =
+            subscribeTimes (n - 1, #1 (Client.step (st, sub)))
+      val stLast = subscribeTimes (65534, st2)
+      val () = checkInt "last packet id" (65535, nextIdOf stLast)
+      val () = checkInt "Subscribe wraps to 1"
+                 (1, nextIdOf (subscribeTimes (1, stLast)))
+      val stPub = #1 (Client.step (stLast, Client.Command
+              (Client.Publish { topic = "t", payload = strBytes "z",
+                                qos = QoS1 })))
+      val () = checkInt "Publish wraps to 1" (1, nextIdOf stPub)
     in () end
 
   fun run () = (reset (); runAll (); Harness.run ())
