@@ -65,8 +65,13 @@ struct
 
   (* big-endian 32-bit *)
   fun u32b n =
-    [(n div 16777216) mod 256, (n div 65536) mod 256,
-     (n div 256) mod 256, n mod 256]
+    if n < 0 orelse n div 65536 > 0xFFFF
+    then raise Mqtt "32-bit value out of range"
+    else u16b (n div 65536) @ u16b (n mod 65536)
+
+  (* one byte *)
+  fun u8b n =
+    if n < 0 orelse n > 0xFF then raise Mqtt "byte value out of range" else n
 
   (* variable byte integer (Remaining Length / property length) *)
   fun varEnc n =
@@ -101,9 +106,13 @@ struct
 
   (* ============================== ENCODE ============================== *)
 
-  (* returns (byte1, body-as-int-list); [ver] selects v3.1.1 vs v5. *)
+  (* returns (byte1, body-as-int-list); [ver] selects v3.1.1 vs v5, except
+     that CONNECT follows its own protocol level, as the decoder does. *)
   fun encodeBody ver pkt =
-    let val props = fn ps => (case ver of V5 => encProps ps | V311 => [])
+    let
+      fun propsFor V5 ps = encProps ps
+        | propsFor V311 _ = []
+      val props = propsFor ver
     in
       case pkt of
         CONNECT { version = pver, cleanSession, keepAlive, clientId,
@@ -112,15 +121,20 @@ struct
             val level = (case pver of V311 => 4 | V5 => 5)
             val flags = if cleanSession then 0x02 else 0x00
             val varHdr = strb "MQTT" @ [level, flags] @ u16b keepAlive
-          in (0x10, varHdr @ props properties @ strb clientId) end
+          in (0x10, varHdr @ propsFor pver properties @ strb clientId) end
       | CONNACK { sessionPresent, returnCode, properties } =>
           let val ackFlags = if sessionPresent then 1 else 0
-          in (0x20, [ackFlags, returnCode] @ props properties) end
+          in (0x20, [ackFlags, u8b returnCode] @ props properties) end
       | PUBLISH { dup, qos, retain, topic, packetId, payload, properties } =>
           let
             val b1 = 0x30 + (if dup then 8 else 0) + qosNum qos * 2
                      + (if retain then 1 else 0)
-            val idb = (case packetId of SOME id => u16b id | NONE => [])
+            val idb =
+              (case (qos, packetId) of
+                 (QoS0, NONE) => []
+               | (QoS0, SOME _) => raise Mqtt "QoS 0 PUBLISH with a packet id"
+               | (_, SOME id) => u16b id
+               | (_, NONE) => raise Mqtt "QoS 1/2 PUBLISH without a packet id")
           in (b1, strb topic @ idb @ props properties @ payloadBytes payload)
           end
       | PUBACK  id => (0x40, u16b id)
@@ -133,20 +147,22 @@ struct
               (List.map (fn (f, q) => strb f @ [qosNum q]) subscriptions)
           in (0x82, u16b packetId @ props properties @ subs) end
       | SUBACK { packetId, returnCodes, properties } =>
-          (0x90, u16b packetId @ props properties @ returnCodes)
+          (0x90, u16b packetId @ props properties
+                 @ List.map u8b returnCodes)
       | UNSUBSCRIBE { packetId, filters, properties } =>
           (0xA2, u16b packetId @ props properties
                  @ List.concat (List.map strb filters))
       | UNSUBACK { packetId, returnCodes, properties } =>
           (case ver of
              V311 => (0xB0, u16b packetId)
-           | V5 => (0xB0, u16b packetId @ encProps properties @ returnCodes))
+           | V5 => (0xB0, u16b packetId @ encProps properties
+                           @ List.map u8b returnCodes))
       | PINGREQ    => (0xC0, [])
       | PINGRESP   => (0xD0, [])
       | DISCONNECT => (0xE0, [])
       | AUTH { reasonCode, properties } =>
           if reasonCode = 0 andalso null properties then (0xF0, [])
-          else (0xF0, reasonCode :: encProps properties)
+          else (0xF0, u8b reasonCode :: encProps properties)
     end
 
   fun encodeWith ver pkt =
@@ -165,17 +181,19 @@ struct
   (* variable byte integer at [start] in [v]; returns (value, nextIndex). *)
   fun varDecodeAt (v, start) =
     let
+      (* the limit is tested before a fifth byte is read or multiplied *)
       fun loop (i, mult, value) =
-        let
-          val byte = Word8.toInt (Word8Vector.sub (v, i))
-          val value = value + (byte mod 128) * mult
-          val () = if mult > 2097152
-                   then raise Mqtt "malformed variable byte integer"
-                   else ()
-        in
-          if byte >= 128 then loop (i + 1, mult * 128, value)
-          else (value, i + 1)
-        end
+        if mult > 2097152 then raise Mqtt "malformed variable byte integer"
+        else if i < 0 orelse i >= Word8Vector.length v
+        then raise Mqtt "truncated variable byte integer"
+        else
+          let
+            val byte = Word8.toInt (Word8Vector.sub (v, i))
+            val value = value + (byte mod 128) * mult
+          in
+            if byte >= 128 then loop (i + 1, mult * 128, value)
+            else (value, i + 1)
+          end
     in loop (start, 1, 0) end
 
   fun decodeRemainingLength (v, off) =
@@ -189,27 +207,22 @@ struct
       fun u8 i = Word8.toInt (Word8Vector.sub (b, i))
       fun rdU16 i = (u8 i * 256 + u8 (i + 1), i + 2)
       fun rdU32 i =
-        (u8 i * 16777216 + u8 (i + 1) * 65536 + u8 (i + 2) * 256 + u8 (i + 3),
-         i + 4)
+        let
+          val (hi, i) = rdU16 i
+          val (lo, i) = rdU16 i
+          val fits = (case Int.maxInt of NONE => true
+                                       | SOME m => hi <= m div 65536)
+        in
+          if fits then (hi * 65536 + lo, i)
+          else raise Mqtt "4-byte value does not fit in int"
+        end
       fun rdStr i =
         let val (len, i) = rdU16 i
             val s = Byte.unpackStringVec (Word8VectorSlice.slice (b, i, SOME len))
         in (s, i + len) end
-      fun rdVar i =
-        let
-          fun loop (i, mult, value) =
-            let
-              val byte = u8 i
-              val value = value + (byte mod 128) * mult
-              val () = if mult > 2097152
-                       then raise Mqtt "malformed variable byte integer"
-                       else ()
-            in if byte >= 128 then loop (i + 1, mult * 128, value)
-               else (value, i + 1) end
-        in loop (i, 1, 0) end
       fun rdProps i =
         let
-          val (plen, i) = rdVar i
+          val (plen, i) = varDecodeAt (b, i)
           val stop = i + plen
           fun loop (i, acc) =
             if i >= stop then (List.rev acc, i)
@@ -371,6 +384,9 @@ struct
 
     fun connected ({ connected = c, ... } : state) = c
 
+    (* packet ids run 1..65535; 0 is not a valid id *)
+    fun idAfter n = if n >= 65535 then 1 else n + 1
+
     fun mk (v, c, n, p) =
       { version = v, connected = c, nextId = n, pendingIn = p }
 
@@ -387,18 +403,21 @@ struct
                                  topic = topic, packetId = NONE,
                                  payload = payload, properties = [] })])
         | Command (Publish { topic, payload, qos }) =>
-            (mk (version, conn, nextId + 1, pendingIn),
+            (mk (version, conn, idAfter nextId, pendingIn),
              [Send (PUBLISH { dup = false, qos = qos, retain = false,
                               topic = topic, packetId = SOME nextId,
                               payload = payload, properties = [] })])
         | Command (Subscribe { filters }) =>
-            (mk (version, conn, nextId + 1, pendingIn),
+            (mk (version, conn, idAfter nextId, pendingIn),
              [Send (SUBSCRIBE { packetId = nextId, subscriptions = filters,
                                 properties = [] })])
         | Command Disconnect =>
             (mk (version, false, nextId, pendingIn), [Send DISCONNECT])
-        | Incoming (CONNACK _) =>
-            (mk (version, true, nextId, pendingIn), [])
+        | Incoming (CONNACK { returnCode, ... }) =>
+            (* any other code is a refusal *)
+            (mk (version, returnCode = 0, nextId, pendingIn), [])
+        | Incoming DISCONNECT =>
+            (mk (version, false, nextId, pendingIn), [])
         | Incoming (PUBACK _)  => (s, [])
         | Incoming (PUBREC id) => (s, [Send (PUBREL id)])
         | Incoming (PUBCOMP _) => (s, [])

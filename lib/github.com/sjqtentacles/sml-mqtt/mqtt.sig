@@ -21,14 +21,17 @@ sig
   (* A small, useful subset of MQTT 5.0 properties.  Only meaningful when
      encoding/decoding with [V5]; ignored under [V311]. *)
   datatype property =
-      SessionExpiryInterval of int   (* id 0x11, 4-byte value *)
+      SessionExpiryInterval of int   (* id 0x11, 4-byte value; decoding one
+                                        that does not fit in [int] raises
+                                        [Mqtt] *)
     | TopicAlias of int              (* id 0x23, 2-byte value *)
 
   type properties = property list
 
   (* Control packets, modelled structurally.  [packetId] is present only
      where the protocol uses one.  [properties] fields are emitted only
-     under [V5]. *)
+     under [V5]; for CONNECT that is the packet's own [version], whatever
+     version the codec is given. *)
   datatype packet =
       CONNECT of { version : version, cleanSession : bool, keepAlive : int,
                    clientId : string, properties : properties }
@@ -59,11 +62,13 @@ sig
   val encodeRemainingLength : int -> Word8Vector.vector
   (* Decode a variable byte integer starting at the given offset; returns
      the value and the number of bytes consumed.  Raises [Mqtt] if it does
-     not terminate within 4 bytes. *)
+     not terminate within 4 bytes or runs past the end of the vector. *)
   val decodeRemainingLength : Word8Vector.vector * int -> int * int
 
   (* ---- packet codec ---- *)
   (* [encode] / [decode] use the MQTT 3.1.1 wire format. *)
+  (* Encoding raises [Mqtt] on a field that does not fit its wire size, and on
+     a PUBLISH whose [packetId] is not [NONE] exactly when [qos] is [QoS0]. *)
   val encode : packet -> Word8Vector.vector
   val decode : Word8Vector.vector -> packet
 
@@ -98,6 +103,8 @@ sig
     (* Initial, disconnected client state for the given protocol version. *)
     val init : version -> state
 
+    (* True from an accepting CONNACK (code 0) until a DISCONNECT is sent or
+       received. *)
     val connected : state -> bool
 
     (* The pure transition: given the current state and an input, produce the
