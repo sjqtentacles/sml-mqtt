@@ -25,8 +25,10 @@ client*:
 - **MQTT 5.0** — the version-parameterised `encodeWith`/`decodeWith` add the
   v5 *properties* block (its own variable-byte-integer length prefix followed
   by id/value pairs). Protocol level 4 (3.1.1) vs 5 (5.0) is distinguished in
-  CONNECT; an empty properties block round-trips, as do the *Session Expiry
-  Interval* (`0x11`) and *Topic Alias* (`0x23`) properties.
+  CONNECT; all 27 properties of the 5.0 specification round-trip, as does an
+  empty block. A *Session Expiry Interval* of `0wxFFFFFFFF` is the session that
+  never expires. A SUBSCRIBE with 5.0 options (No Local, Retain As
+  Published, Retain Handling) is a `SUBSCRIBE5`; any other is a `SUBSCRIBE`.
 - **Pure client** — `Client.step : state * input -> state * output list`
   models the connection as a value. The transport is *injected*: you feed it
   client commands and incoming packets, and it returns the packets to send
@@ -97,8 +99,14 @@ sig
   exception Mqtt of string
   datatype qos = QoS0 | QoS1 | QoS2
   datatype version = V311 | V5
-  datatype property = SessionExpiryInterval of int | TopicAlias of int
+  datatype property =   (* all 27 of MQTT 5.0; see mqtt.sig *)
+      SessionExpiryInterval of Word32.word | TopicAlias of int
+    | ReceiveMaximum of int | ReasonString of string
+    | UserProperty of string * string | (* ... *)
   type properties = property list
+  type subOptions = { qos : qos, noLocal : bool, retainAsPublished : bool,
+                      retainHandling : int }
+  val subQos : qos -> subOptions   (* every other option off *)
   datatype packet =
       CONNECT of { version : version, cleanSession : bool, keepAlive : int,
                    clientId : string, properties : properties }
@@ -118,6 +126,9 @@ sig
                     properties : properties }
     | PINGREQ | PINGRESP | DISCONNECT
     | AUTH of { reasonCode : int, properties : properties }
+    | SUBSCRIBE5 of { packetId : int,
+                      subscriptions : (string * subOptions) list,
+                      properties : properties }
 
   val encodeRemainingLength : int -> Word8Vector.vector
   val decodeRemainingLength : Word8Vector.vector * int -> int * int
@@ -147,7 +158,11 @@ end
 
 `encode`/`decode` use the MQTT 3.1.1 wire format; `encodeWith`/`decodeWith`
 take an explicit `version` (only `V5` emits a properties block). Malformed,
-truncated or out-of-range input raises `Mqtt`.
+truncated or out-of-range input raises `Mqtt`, and so do bytes after the packet:
+pass one packet at a time
+(`mqtt.sig` says how to find where each ends). The will, user name and password of a CONNECT, and
+the 5.0 reason code and properties of PUBACK, PUBREC, PUBREL, PUBCOMP and
+DISCONNECT, are skipped when decoding, as `packet` has no field for them.
 
 ## Example
 
@@ -176,8 +191,7 @@ boundary values, byte-exact MQTT 3.1.1 golden vectors (CONNECT, CONNACK,
 PUBLISH QoS0/1/2, SUBSCRIBE, SUBACK, UNSUBSCRIBE, UNSUBACK, PINGREQ, PINGRESP,
 DISCONNECT, and the PUBACK/PUBREC/PUBREL/PUBCOMP acknowledgements) verified in
 *both* directions (`encode` and `decode`), MQTT 5.0 packets with an empty
-properties block and with Session Expiry Interval / Topic Alias properties,
-malformed-input errors, and the full QoS1/QoS2 client handshakes (outbound and
+properties block and with each of the 27 properties, malformed-input errors, and the full QoS1/QoS2 client handshakes (outbound and
 inbound) through the pure state machine.
 
 ```sh
@@ -185,7 +199,7 @@ make test        # MLton
 make test-poly   # Poly/ML
 ```
 
-Both compilers report `86 passed, 0 failed`.
+Both compilers report `242 passed, 0 failed`.
 
 ## License
 
